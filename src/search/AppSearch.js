@@ -49,6 +49,7 @@ function _buildAppCache() {
             name: name,
             searchName: name.toLowerCase(),
             searchId: id.toLowerCase(),
+            searchKeywords: (app.get_keywords?.() ?? []).join(' ').toLowerCase(),
             description: app.get_description(),
             id: id,
             icon: app.get_icon(),
@@ -66,49 +67,40 @@ function _ensureAppCache() {
     }
 }
 
-export function searchApps(text, limit = 50, settings) {
+export function getAppById(id) {
     _ensureAppCache();
-    
+    return _state.appCache.find(app => app.id === id) ?? null;
+}
+
+export function searchApps(text, limit = 50, useFuzzy = true) {
+    _ensureAppCache();
+
     if (!text || text.trim() === '') return [];
-    
-    let query = text.trim().toLowerCase();
-    
-    let useFuzzy = false;
-    if (settings) {
-        try {
-            useFuzzy = settings.get_boolean('enable-fuzzy-search');
-        } catch (e) {
-            useFuzzy = false;
-        }
-    }
-    
-    let matches = _state.appCache.map(app => {
-        let score = 0;
-        let exactNameMatch = app.searchName.includes(query);
-        let exactIdMatch = app.searchId.includes(query);
-        let startsWithMatch = app.searchName.startsWith(query);
-        
-        if (startsWithMatch) {
+
+    const query = text.trim().toLowerCase();
+
+    const usage = new Map();
+    for (const id of HistoryManager.getRecentIds(Infinity))
+        usage.set(id, HistoryManager.getScore(id));
+
+    const matches = _state.appCache.map(app => {
+        let score;
+        if (app.searchName.startsWith(query)) {
             score = 3000;
-        } else if (exactNameMatch) {
+        } else if (app.searchName.includes(query)) {
             score = 2000;
-        } else if (exactIdMatch) {
+        } else if (app.searchId.includes(query) || app.searchKeywords.includes(query)) {
             score = 1000;
         } else if (useFuzzy) {
-            let fuzzyScore = fuzzyMatchScore(query, app.searchName);
-            if (fuzzyScore > -1) {
-                score = fuzzyScore;
-            } else {
-                return null;
-            }
+            const fuzzyScore = fuzzyMatchScore(query, app.searchName);
+            if (fuzzyScore < 0) return null;
+            score = fuzzyScore;
         } else {
             return null;
         }
 
-        let usageCount = HistoryManager.getScore(app.id);
-        let usageBoost = usageCount * 100;
-        score += usageBoost;
-
+        const usageCount = usage.get(app.id) ?? 0;
+        score += usageCount * 100;
         return { app, score, usageCount };
     }).filter(item => item !== null);
 
@@ -117,7 +109,7 @@ export function searchApps(text, limit = 50, settings) {
         if (b.usageCount !== a.usageCount) return b.usageCount - a.usageCount;
         return a.app.searchName.localeCompare(b.app.searchName);
     });
-    
+
     return matches.slice(0, limit).map(m => m.app);
 }
 

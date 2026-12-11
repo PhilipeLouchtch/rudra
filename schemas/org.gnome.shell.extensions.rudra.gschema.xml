@@ -9,6 +9,7 @@
     </key>
 
     <key name="corner-radius" type="i">
+      <range min="0" max="60"/>
       <default>20</default>
       <summary>Corner radius</summary>
     </key>
@@ -19,15 +20,21 @@
     </key>
 
     <key name="max-results" type="i">
+      <range min="1" max="50"/>
       <default>10</default>
+      <summary>Maximum number of results</summary>
     </key>
 
     <key name="visible-results" type="i">
+      <range min="1" max="20"/>
       <default>5</default>
+      <summary>Rows shown before scrolling</summary>
     </key>
 
     <key name="result-spacing" type="i">
+      <range min="0" max="20"/>
       <default>4</default>
+      <summary>Vertical space between result rows</summary>
     </key>
 
     <key name="enable-fuzzy-search" type="b">
@@ -35,39 +42,26 @@
       <summary>Enable fuzzy search</summary>
     </key>
 
+    <key name="show-recent-apps" type="b">
+      <default>true</default>
+      <summary>Show recently launched apps when the search is empty</summary>
+    </key>
+
+    <key name="close-on-outside-click" type="b">
+      <default>true</default>
+      <summary>Close the launcher when clicking outside of it</summary>
+    </key>
+
     <key name="launcher-width" type="i">
-      <range min="400" max="1200"/>
+      <range min="400" max="1400"/>
       <default>900</default>
       <summary>Total width of the launcher</summary>
     </key>
 
-    <key name="ai-provider" type="i">
-        <default>0</default>
-        <summary>AI Provider</summary>
-        <description>0 = Gemini, 1 = Groq, 2 = Ollama, 3 = Perplexity, 4 = Cohere</description>
+    <key name="search-history" type="as">
+      <default>[]</default>
+      <summary>Recently launched apps</summary>
     </key>
-
-    <key name="ai-api-key-gemini" type="s"><default>""</default></key>
-    <key name="ai-api-key-groq" type="s"><default>""</default></key>
-    <key name="ai-api-key-perplexity" type="s"><default>""</default></key>
-    <key name="ai-api-key-cohere" type="s"><default>""</default></key>
-
-    <key name="search-history" type="as"><default>[]</default></key>
-    <key name="ai-chat-history" type="as"><default>[]</default></key>
-    
-    <key name="clipboard-history-size" type="i"><default>50</default></key>
-
-    <key name="trigger-ai" type="s"><default>'?'</default></key>
-    <key name="trigger-clipboard" type="s"><default>'cb'</default></key>
-    <key name="trigger-plugin" type="s"><default>'p'</default></key>
-    <key name="trigger-icon" type="s"><default>'ic'</default></key>
-    <key name="trigger-emoji" type="s"><default>'em'</default></key>
-    <key name="trigger-google" type="s"><default>'g'</default></key>
-    <key name="trigger-youtube" type="s"><default>'yt'</default></key>
-    <key name="trigger-ddg" type="s"><default>'ddg'</default></key>
-    <key name="trigger-wiki" type="s"><default>'w'</default></key>
-    <key name="trigger-perplexity" type="s"><default>'px'</default></key>
-    <key name="trigger-cohere" type="s"><default>'co'</default></key>
 
   </schema>
 </schemalist>

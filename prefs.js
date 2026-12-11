@@ -34,8 +34,6 @@ export default class RudraPreferences extends ExtensionPreferences {
 
         window.add(this._createGeneralPage(window));
         window.add(this._createAppearancePage());
-        window.add(this._createTriggersPage());
-        window.add(this._createAIPage());
         window.add(this._createAboutPage(window));
 
         window.connect('destroy', () => {
@@ -77,57 +75,43 @@ export default class RudraPreferences extends ExtensionPreferences {
         searchGroup.add(fuzzyRow);
         this._addSpinRow(searchGroup, 'max-results', 'Max Results', 'Maximum results to fetch', 'view-list-symbolic', 1, 50);
         this._addSpinRow(searchGroup, 'visible-results', 'Visible Rows', 'Rows shown before scrolling', 'format-justify-fill-symbolic', 1, 20);
-        this._addSpinRow(searchGroup, 'clipboard-history-size', 'Clipboard History Size', 'Number of items to keep in history', 'edit-paste-symbolic', 10, 500, 10);
         page.add(searchGroup);
 
-        return page;
-    }
+        const behaviourGroup = new Adw.PreferencesGroup({ title: 'Behaviour' });
 
-    _createTriggersPage() {
-        const page = new Adw.PreferencesPage({ title: 'Triggers', icon_name: 'terminal-symbolic' });
-        const group = new Adw.PreferencesGroup({ title: 'Custom Commands', description: 'Change the prefix used to trigger features. (Must be unique!)' });
-
-        const triggers = [
-            { key: 'trigger-ai', title: 'Ask AI' },
-            { key: 'trigger-clipboard', title: 'Clipboard History' },
-            { key: 'trigger-plugin', title: 'Plugins' },
-            { key: 'trigger-icon', title: 'Icon Browser' },
-            { key: 'trigger-emoji', title: 'Emoji Browser' },
-            { key: 'trigger-google', title: 'Google Search' },
-            { key: 'trigger-youtube', title: 'YouTube Search' },
-            { key: 'trigger-ddg', title: 'DuckDuckGo Search' },
-            { key: 'trigger-wiki', title: 'Wikipedia Search' },
-            { key: 'trigger-perplexity', title: 'Perplexity Search' },
-            { key: 'trigger-cohere', title: 'Cohere Search' }
-        ];
-
-        let rows = [];
-
-        const validateTriggers = () => {
-            let values = triggers.map(t => this.settings.get_string(t.key).trim());
-            rows.forEach((row, idx) => {
-                let val = values[idx];
-                if (!val) { row.add_css_class('error'); return; }
-                let count = values.filter(v => v === val).length;
-                if (count > 1) {
-                    row.add_css_class('error');
-                } else {
-                    row.remove_css_class('error');
-                }
-            });
-        };
-
-        triggers.forEach(t => {
-            const row = new Adw.EntryRow({ title: t.title });
-            this.settings.bind(t.key, row, 'text', Gio.SettingsBindFlags.DEFAULT);
-            row.connect('changed', validateTriggers);
-            row.add_suffix(this._makeResetBtn(t.key));
-            group.add(row);
-            rows.push(row);
+        const recentRow = new Adw.SwitchRow({
+            title: 'Show Recent Apps',
+            subtitle: 'List recently launched apps when the search is empty',
+            icon_name: 'document-open-recent-symbolic'
         });
+        this.settings.bind('show-recent-apps', recentRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        behaviourGroup.add(recentRow);
 
-        validateTriggers();
-        page.add(group);
+        const outsideRow = new Adw.SwitchRow({
+            title: 'Close on Outside Click',
+            subtitle: 'Hide the launcher when clicking outside of it',
+            icon_name: 'window-close-symbolic'
+        });
+        this.settings.bind('close-on-outside-click', outsideRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        behaviourGroup.add(outsideRow);
+
+        const clearRow = new Adw.ActionRow({
+            title: 'Launch History',
+            subtitle: 'Used for recent apps and to rank frequently used apps higher',
+            icon_name: 'edit-clear-all-symbolic'
+        });
+        const clearBtn = new Gtk.Button({
+            label: 'Clear', valign: Gtk.Align.CENTER, css_classes: ['destructive-action']
+        });
+        const syncClearBtn = () => clearBtn.set_sensitive(this.settings.get_strv('search-history').length > 0);
+        clearBtn.connect('clicked', () => this.settings.set_strv('search-history', []));
+        this._bindSignal('search-history', syncClearBtn);
+        syncClearBtn();
+        clearRow.add_suffix(clearBtn);
+        behaviourGroup.add(clearRow);
+
+        page.add(behaviourGroup);
+
         return page;
     }
 
@@ -204,61 +188,6 @@ export default class RudraPreferences extends ExtensionPreferences {
         return page;
     }
 
-    _createAIPage() {
-        const page = new Adw.PreferencesPage({ title: 'AI Assistant', icon_name: 'system-run-symbolic' });
-
-        const engineGroup = new Adw.PreferencesGroup({ 
-            title: 'AI Engine (BYOK)',
-            description: 'Choose your preferred AI and enter your personal API key. Your key stays on your device.'
-        });
-
-        const providerRow = new Adw.ComboRow({
-            title: 'Select AI Provider',
-            model: Gtk.StringList.new(['Google Gemini (Free)', 'Groq (Fastest)', 'Ollama (Local AI)', 'Perplexity (Smart)', 'Cohere (Free Web AI)'])
-        });
-        this.settings.bind('ai-provider', providerRow, 'selected', Gio.SettingsBindFlags.DEFAULT);
-        engineGroup.add(providerRow);
-
-        const geminiKeyRow = new Adw.PasswordEntryRow({ title: 'Gemini API Key' });
-        this.settings.bind('ai-api-key-gemini', geminiKeyRow, 'text', Gio.SettingsBindFlags.DEFAULT);
-        engineGroup.add(geminiKeyRow);
-
-        const groqKeyRow = new Adw.PasswordEntryRow({ title: 'Groq API Key' });
-        this.settings.bind('ai-api-key-groq', groqKeyRow, 'text', Gio.SettingsBindFlags.DEFAULT);
-        engineGroup.add(groqKeyRow);
-
-        const perpKeyRow = new Adw.PasswordEntryRow({ title: 'Perplexity API Key' });
-        this.settings.bind('ai-api-key-perplexity', perpKeyRow, 'text', Gio.SettingsBindFlags.DEFAULT);
-        engineGroup.add(perpKeyRow);
-
-        const cohereKeyRow = new Adw.PasswordEntryRow({ title: 'Cohere API Key' });
-        this.settings.bind('ai-api-key-cohere', cohereKeyRow, 'text', Gio.SettingsBindFlags.DEFAULT);
-        engineGroup.add(cohereKeyRow);
-
-        const updateVisibility = () => {
-            let provider = this.settings.get_int('ai-provider');
-            geminiKeyRow.visible = (provider === 0);
-            groqKeyRow.visible = (provider === 1);
-            perpKeyRow.visible = (provider === 3);
-            cohereKeyRow.visible = (provider === 4);
-        };
-        
-        this._bindSignal('ai-provider', updateVisibility);
-        updateVisibility();
-        page.add(engineGroup);
-
-        const helpGroup = new Adw.PreferencesGroup({ title: 'Need Help?' });
-        const helpRow = new Adw.ActionRow({
-            title: 'How to get a free API Key?',
-            subtitle: 'Open Rudra Launcher and type "? help" to read the guide.',
-            icon_name: 'dialog-information-symbolic'
-        });
-        helpGroup.add(helpRow);
-        page.add(helpGroup);
-
-        return page;
-    }
-
     _createAboutPage(window) {
         const page = new Adw.PreferencesPage({ title: 'About', icon_name: 'help-about-symbolic' });
         
@@ -284,7 +213,7 @@ export default class RudraPreferences extends ExtensionPreferences {
         heroBox.append(logo);
         
         heroBox.append(new Gtk.Label({ label: '<span size="xx-large" weight="bold">Rudra</span>', use_markup: true, margin_top: 8 }));
-        heroBox.append(new Gtk.Label({ label: 'A lightning-fast launcher for GNOME Shell', css_classes: ['dim-label'], margin_bottom: 4 }));
+        heroBox.append(new Gtk.Label({ label: 'A lightning-fast app launcher for GNOME Shell', css_classes: ['dim-label'], margin_bottom: 4 }));
         heroBox.append(new Gtk.Label({ label: 'Version 8  •  GPL-3.0', css_classes: ['dim-label', 'caption'] }));
 
         const row = new Adw.ActionRow(); 
@@ -314,8 +243,7 @@ export default class RudraPreferences extends ExtensionPreferences {
         const group = new Adw.PreferencesGroup({ title: 'Credits' }); 
         page.add(group);
         group.add(new Adw.ActionRow({ title: 'Narkagni', subtitle: 'Author &amp; Maintainer', icon_name: 'avatar-default-symbolic' }));
-        group.add(new Adw.ActionRow({ title: 'Features', subtitle: 'App search · File hunt (.) · Command runner (>) · Google (g ) · YouTube (yt )', icon_name: 'starred-symbolic' }));
-        group.add(new Adw.ActionRow({ title: 'Disclaimer', subtitle: 'Not affiliated with Google or YouTube', icon_name: 'dialog-information-symbolic' }));
+        group.add(new Adw.ActionRow({ title: 'Usage', subtitle: 'Type to search · ↑/↓ to select · Tab/→ to complete · Enter to launch · Esc to close', icon_name: 'starred-symbolic' }));
     }
 
     _buildAboutDonations(page, window) {
@@ -355,7 +283,7 @@ export default class RudraPreferences extends ExtensionPreferences {
                 window.get_display().get_clipboard().set_content(Gdk.ContentProvider.new_for_value(address));
                 try { 
                     window.add_toast(new Adw.Toast({ title: `${coin} address copied!`, timeout: 2 })); 
-                } catch (error) {}
+                } catch {}
             });
             
             row.add_suffix(copyBtn); 

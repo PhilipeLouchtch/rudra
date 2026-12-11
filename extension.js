@@ -23,69 +23,31 @@ import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import { LauncherUI } from './src/ui/LauncherUI.js';
 import { cleanupAppSearch } from './src/search/AppSearch.js';
-import { cleanupFileSearch } from './src/search/FileSearch.js';
-import { SnippetManager } from './src/services/SnippetManager.js';
-import { ClipboardManager } from './src/services/ClipboardManager.js';
 
 
-export default class KeyboardLauncher extends Extension {
+export default class RudraExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
-        
-        this._ui = new LauncherUI(
-            this._settings, 
-            () => { this.openPreferences(); }, 
-            this.uuid, 
-            this.path
-        );
-        
-        this._bindKey();
-        
-        this._settingsChangedId = this._settings.connect('changed::toggle-launcher', () => {
-            this._bindKey();
-        });
-    }
+        this._ui = new LauncherUI(this._settings);
 
-    _bindKey() {
-        if (this._keybindingBound) {
-            Main.wm.removeKeybinding('toggle-launcher');
-            this._keybindingBound = false;
-        }
-        
+        // Main.wm.addKeybinding() reads the accelerator from the settings key
+        // and follows changes to it on its own.
         Main.wm.addKeybinding(
             'toggle-launcher',
             this._settings,
-            Meta.KeyBindingFlags.NONE,
-            Shell.ActionMode.ALL,
-            () => { 
-                this._ui.toggle(); 
-            }
-        );
-
-        this._keybindingBound = true; 
+            Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+            Shell.ActionMode.NORMAL | Shell.ActionMode.POPUP,
+            () => this._ui?.toggle());
     }
 
+    // Must stay synchronous: GNOME Shell 51 throws if disable() is async.
     disable() {
-        if (this._settingsChangedId) {
-            this._settings.disconnect(this._settingsChangedId);
-            this._settingsChangedId = null;
-        }
-        
-        if (this._keybindingBound) {
-            Main.wm.removeKeybinding('toggle-launcher');
-            this._keybindingBound = false;
-        }
+        Main.wm.removeKeybinding('toggle-launcher');
 
-        if (this._ui) {
-            this._ui.destroy();
-            this._ui = null;
-        }
+        this._ui?.destroy();
+        this._ui = null;
 
-        this._settings = null;
-        
         cleanupAppSearch();
-        cleanupFileSearch();
-        ClipboardManager.destroy();
-        SnippetManager.destroy();
+        this._settings = null;
     }
-} 
+}

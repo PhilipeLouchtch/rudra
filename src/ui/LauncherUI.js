@@ -18,552 +18,601 @@
 
 import St from 'gi://St';
 import GLib from 'gi://GLib';
+import Mtk from 'gi://Mtk';
+import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
 import Clutter from 'gi://Clutter';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import { ensureActorVisibleInScrollView } from 'resource:///org/gnome/shell/misc/animationUtils.js';
 
-import { SearchResults } from './SearchResults.js';
-import { bindEntryEvents } from './LauncherInput.js';
-import { setCategory } from '../browsers/EmojiBrowser.js';
-import { setIconCategory } from '../browsers/IconBrowser.js';
-import { SnippetManager } from '../services/SnippetManager.js';
+import { searchApps, getAppById } from '../search/AppSearch.js';
 import { HistoryManager } from '../services/HistoryManager.js';
-import { initEmojis, getTrigger } from '../core/QueryParser.js';
-import { applyTheme, positionLauncherBox } from './ThemeManager.js';
-import { setupFilterMenu, setupCategoryMenu, setupTagMenu, setupViewToggle } from './LauncherMenus.js';
 
+const ICON_SIZE = 32;
+const SEARCH_DELAY_MS = 60;
+// Accent colour of the light palette (matches stylesheet.css).
+const HIGHLIGHT_COLOR = '#1c71d8';
+
+const MOD_MASK = Clutter.ModifierType.SHIFT_MASK |
+    Clutter.ModifierType.CONTROL_MASK |
+    Clutter.ModifierType.MOD1_MASK |
+    Clutter.ModifierType.SUPER_MASK |
+    Clutter.ModifierType.HYPER_MASK |
+    Clutter.ModifierType.META_MASK;
+
+const ACCEL_MODS = {
+    shift: Clutter.ModifierType.SHIFT_MASK,
+    control: Clutter.ModifierType.CONTROL_MASK,
+    ctrl: Clutter.ModifierType.CONTROL_MASK,
+    primary: Clutter.ModifierType.CONTROL_MASK,
+    alt: Clutter.ModifierType.MOD1_MASK,
+    mod1: Clutter.ModifierType.MOD1_MASK,
+    super: Clutter.ModifierType.SUPER_MASK,
+    hyper: Clutter.ModifierType.HYPER_MASK,
+    meta: Clutter.ModifierType.META_MASK,
+};
+
+function escapeMarkup(str) {
+    return GLib.markup_escape_text(str ?? '', -1);
+}
+
+/* Returns the indices of the characters in `text` that match `query`. */
+function matchedIndices(text, query) {
+    if (!query) return [];
+    const t = text.toLowerCase();
+    const q = query.toLowerCase();
+
+    const pos = t.indexOf(q);
+    if (pos !== -1)
+        return Array.from({ length: q.length }, (_, i) => pos + i);
+
+    // Fuzzy: highlight characters in order.
+    const out = [];
+    let ti = 0;
+    for (const ch of q) {
+        ti = t.indexOf(ch, ti);
+        if (ti === -1) return [];
+        out.push(ti++);
+    }
+    return out;
+}
+
+function highlightMarkup(text, query) {
+    const idx = new Set(matchedIndices(text, query));
+    if (idx.size === 0) return escapeMarkup(text);
+    let out = '';
+    let open = false;
+    for (let i = 0; i < text.length; i++) {
+        const hit = idx.has(i);
+        if (hit && !open) { out += `<span foreground="${HIGHLIGHT_COLOR}" weight="bold">`; open = true; }
+        if (!hit && open) { out += '</span>'; open = false; }
+        out += escapeMarkup(text[i]);
+    }
+    if (open) out += '</span>';
+    // Clutter lets the label colour override a colour span that starts at
+    // index 0, so lead with a zero-width space.
+    return `\u200b${out}`;
+}
 
 export class LauncherUI {
-
-    constructor(settings, openPrefsCallback, uuid, extPath) {
+    constructor(settings) {
         this._settings = settings;
-        this._openPrefsCallback = openPrefsCallback;
-        this._uuid = uuid;
-        this._extPath = extPath;
-
-        initEmojis(this._extPath);
-        HistoryManager.init(this._settings);
+        HistoryManager.init(settings);
 
         this._isOpen = false;
-        this._isPreviewMode = false;
-
-        this._userTypedText = '';
+        this._grab = null;
+        this._results = [];
+        this._rows = [];
+        this._selected = -1;
+        this._query = '';
+        this._completion = '';
         this._updatingEntry = false;
-        this._suggestedSuffix = '';
-
-        this._autocompleteIdleId = 0;
-        this._focusTimeoutId = 0;
-        this._searchTimeoutId = 0;
-        this._previewTimeoutId = 0;
+        this._searchId = 0;
+        this._focusId = 0;
 
         this._buildUI();
+        this._applyStyle();
+        this._parseToggleAccel();
 
-        const safeSettings = {
-            get_string: (k) => { try { return this._settings.get_string(k); } catch(e) { return ''; } },
-            get_int: (k) => { try { return this._settings.get_int(k); } catch(e) { return 0; } },
-            get_double: (k) => { try { return this._settings.get_double(k); } catch(e) { return 0.0; } },
-            get_boolean: (k) => { try { return this._settings.get_boolean(k); } catch(e) { return false; } }
-        };
-
-        applyTheme(safeSettings, {
-            mainBox: this._mainBox,
-            tintBg: this._tintBg,
-            contentBox: this._contentBox,
-            entry: this._entry,
-            hintLabel: this._hintLabel,
-            resultsView: this._resultsView
-        });
-        this._syncHintFont();
-
-        this._overviewShowingId = Main.overview.connect('showing', () => {
-            if (this._isOpen === true) this.close();
+        this._settingsId = this._settings.connect('changed', (_s, key) => {
+            if (key === 'toggle-launcher')
+                this._parseToggleAccel();
+            else if (key !== 'search-history')
+                this._applyStyle();
         });
 
-        this._settingsSignal = this._settings.connect('changed', (settings, key) => {
-            const visualKeys = [
-                'font-name', 'launcher-width', 'corner-radius'
-            ];
-
-            if (!visualKeys.includes(key) && key) return;
-
-            let newWidth = 660;
-            try { newWidth = this._settings.get_int('launcher-width'); } catch(e) {}
-            
-            if (this._contentBox) this._contentBox.set_width(newWidth);
-            if (this._mainBox) this._mainBox.set_width(newWidth);
-
-            applyTheme(safeSettings, {
-                mainBox: this._mainBox,
-                tintBg: this._tintBg,
-                contentBox: this._contentBox,
-                entry: this._entry,
-                hintLabel: this._hintLabel,
-                resultsView: this._resultsView
-            });
-
-            if (this._resultsView) {
-                this._resultsView.updateHighlightColor();
-                this._resultsView.refreshSelectionColor();
-
-                if (!this._isOpen) {
-                    this.open(true);
-                } else {
-                    this._isPreviewMode = true;
-                    this._container.reactive = false;
-                    global.stage.set_key_focus(null);
-                    positionLauncherBox(this._mainBox, this._settings);
-                    if (this._previewTimeoutId) {
-                        GLib.source_remove(this._previewTimeoutId);
-                    }
-                    this._previewTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 4000, () => {
-                        this._previewTimeoutId = 0;
-                        if (this._isOpen && this._isPreviewMode) this.close();
-                        return GLib.SOURCE_REMOVE;
-                    });
-                }
-            }
-        });
-
-        this._updateToggleShortcut();
-        this._shortcutSignal = this._settings.connect('changed::toggle-launcher', () => this._updateToggleShortcut());
+        this._overviewId = Main.overview.connect('showing', () => this.close());
     }
 
-    _parseAccelerator(accelerator) {
+    /* ---------------------------------------------------------------- UI */
+
+    _buildUI() {
+        // Full-screen, invisible overlay that catches clicks outside the box.
+        this._overlay = new St.Widget({
+            style_class: 'rudra-overlay',
+            visible: false,
+            reactive: true,
+            layout_manager: new Clutter.FixedLayout(),
+        });
+        this._overlay.add_constraint(new Clutter.BindConstraint({
+            source: global.stage,
+            coordinate: Clutter.BindCoordinate.ALL,
+        }));
+        this._overlay.connect('button-press-event', (_a, event) => {
+            if (!this._settings.get_boolean('close-on-outside-click'))
+                return Clutter.EVENT_PROPAGATE;
+            const [x, y] = event.get_coords();
+            const [bx, by] = this._box.get_transformed_position();
+            const [bw, bh] = this._box.get_transformed_size();
+            if (x < bx || x > bx + bw || y < by || y > by + bh) {
+                this.close();
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+        });
+
+        this._box = new St.BoxLayout({
+            style_class: 'rudra-box',
+            orientation: Clutter.Orientation.VERTICAL,
+            reactive: true,
+        });
+
+        // Entry with a "ghost" completion label stacked underneath it.
+        const entryStack = new St.Widget({
+            style_class: 'rudra-entry-stack',
+            layout_manager: new Clutter.BinLayout(),
+            x_expand: true,
+            clip_to_allocation: true,
+        });
+
+        this._ghost = new St.Label({
+            style_class: 'rudra-ghost',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        this._ghost.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+
+        this._entry = new St.Entry({
+            style_class: 'rudra-entry',
+            hint_text: 'Search apps…',
+            can_focus: true,
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        entryStack.add_child(this._ghost);
+        entryStack.add_child(this._entry);
+
+        const header = new St.BoxLayout({
+            style_class: 'rudra-header',
+            orientation: Clutter.Orientation.HORIZONTAL,
+            x_expand: true,
+        });
+        this._searchIcon = new St.Icon({
+            style_class: 'rudra-search-icon',
+            icon_name: 'system-search-symbolic',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        header.add_child(this._searchIcon);
+        header.add_child(entryStack);
+
+        this._separator = new St.Widget({ style_class: 'rudra-separator', visible: false });
+
+        this._list = new St.BoxLayout({
+            style_class: 'rudra-list',
+            orientation: Clutter.Orientation.VERTICAL,
+            x_expand: true,
+        });
+        this._scroll = new St.ScrollView({
+            style_class: 'rudra-scroll',
+            hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC,
+            overlay_scrollbars: true,
+            x_expand: true,
+            visible: false,
+        });
+        this._scroll.set_child(this._list);
+
+        this._emptyLabel = new St.Label({
+            style_class: 'rudra-empty',
+            text: 'No matching apps',
+            visible: false,
+        });
+
+        this._box.add_child(header);
+        this._box.add_child(this._separator);
+        this._box.add_child(this._scroll);
+        this._box.add_child(this._emptyLabel);
+        this._overlay.add_child(this._box);
+
+        Main.layoutManager.uiGroup.add_child(this._overlay);
+
+        const text = this._entry.clutter_text;
+        text.connect('text-changed', () => this._onTextChanged());
+        text.connect('key-press-event', (_a, event) => this._onKeyPress(event));
+        text.connect('activate', () => this._activateSelected());
+    }
+
+    _fontInfo() {
+        let family = 'Sans';
+        let size = 12;
+        try {
+            const fd = Pango.FontDescription.from_string(this._settings.get_string('font-name'));
+            if (fd.get_family()) family = fd.get_family();
+            const s = fd.get_size() / (fd.get_size_is_absolute() ? 1 : Pango.SCALE);
+            if (s > 0) size = s;
+        } catch { }
+        return { family: family.replace(/"/g, ''), size };
+    }
+
+    _applyStyle() {
+        const { family, size } = this._fontInfo();
+        const radius = this._settings.get_int('corner-radius');
+        const width = this._settings.get_int('launcher-width');
+
+        this._spacing = this._settings.get_int('result-spacing');
+        this._font = `font-family: "${family}"; font-size: ${size}pt;`;
+        this._entryFont = `font-family: "${family}"; font-size: ${size + 5}pt;`;
+
+        this._box.set_width(width);
+        this._box.set_style(`border-radius: ${radius}px;`);
+        this._entry.set_style(this._entryFont);
+        this._ghost.set_style(this._entryFont);
+        this._searchIcon.set_icon_size(Math.round((size + 5) * 1.6));
+        this._emptyLabel.set_style(this._font);
+
+        const innerRadius = Math.max(0, Math.min(radius - 8, 12));
+        this._rowRadius = `border-radius: ${innerRadius}px;`;
+
+        if (this._isOpen) {
+            this._position();
+            this._renderResults();
+        }
+    }
+
+    _position() {
+        const [px, py] = global.get_pointer();
+        const rect = new Mtk.Rectangle({ x: px, y: py, width: 1, height: 1 });
+        let monitor = global.display.get_monitor_index_for_rect(rect);
+        if (monitor < 0) monitor = global.display.get_primary_monitor();
+        const geo = global.display.get_monitor_geometry(monitor);
+        const width = Math.min(this._settings.get_int('launcher-width'), geo.width - 40);
+        this._box.set_width(width);
+        this._box.set_position(
+            Math.floor(geo.x + (geo.width - width) / 2),
+            Math.floor(geo.y + geo.height * 0.22));
+    }
+
+    /* ----------------------------------------------------------- shortcut */
+
+    _parseToggleAccel() {
+        this._toggleKey = null;
+        this._toggleMods = 0;
+        const accel = this._settings.get_strv('toggle-launcher')[0];
+        if (!accel) return;
+
         let mods = 0;
-        let keyName = accelerator;
-        const modifierMap = {
-            '<Super>': Clutter.ModifierType.SUPER_MASK,
-            '<Ctrl>': Clutter.ModifierType.CONTROL_MASK,
-            '<Control>': Clutter.ModifierType.CONTROL_MASK,
-            '<Primary>': Clutter.ModifierType.CONTROL_MASK,
-            '<Alt>': Clutter.ModifierType.MOD1_MASK,
-            '<Shift>': Clutter.ModifierType.SHIFT_MASK
-        };
-        for (const [modStr, modValue] of Object.entries(modifierMap)) {
-            if (keyName.includes(modStr)) {
-                mods |= modValue;
-                keyName = keyName.replace(modStr, '');
-            }
-        }
-
-        let keyval = Clutter[`KEY_${keyName}`];
-        if (keyval === undefined || keyval === Clutter.KEY_VoidSymbol) {
-            const lowerName = keyName.toLowerCase();
-            if (lowerName === 'space') keyval = Clutter.KEY_space;
-            else if (lowerName === 'return' || lowerName === 'enter') keyval = Clutter.KEY_Return;
-            else if (keyName.length === 1) keyval = keyName.charCodeAt(0);
-            else keyval = 0;
-        }
-
-        return [keyval, mods];
-    }
-
-    _updateToggleShortcut() {
-        let accelerator = '';
-        try { accelerator = this._settings.get_strv('toggle-launcher')[0] || ''; } catch(e){}
-        if (!accelerator) {
-            this._toggleKeyval = null;
-            this._toggleMods = null;
-            return;
-        }
-        let [keyval, mods] = this._parseAccelerator(accelerator);
-        this._toggleKeyval = keyval;
+        const key = accel.replace(/<([^>]+)>/g, (_m, name) => {
+            mods |= ACCEL_MODS[name.toLowerCase()] ?? 0;
+            return '';
+        });
+        const keyvals = [key, key.toLowerCase(), key.toUpperCase()]
+            .map(k => Clutter[`KEY_${k}`])
+            .filter(k => k !== undefined && k !== Clutter.KEY_VoidSymbol);
+        if (keyvals.length === 0) return;
+        this._toggleKey = new Set(keyvals);
         this._toggleMods = mods;
     }
 
-    _restoreAfterSnippetForm() {
-        if (this._headerBox) this._headerBox.show();
-        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            if (this._isOpen) global.stage.set_key_focus(this._entry);
+    _isToggleShortcut(event) {
+        if (!this._toggleKey) return false;
+        const mods = event.get_state() & MOD_MASK;
+        return this._toggleKey.has(event.get_key_symbol()) && mods === this._toggleMods;
+    }
+
+    /* ------------------------------------------------------------ search */
+
+    _onTextChanged() {
+        if (this._updatingEntry) return;
+        this._query = this._entry.get_text();
+        this._ghost.hide();
+
+        if (this._searchId) GLib.source_remove(this._searchId);
+        this._searchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SEARCH_DELAY_MS, () => {
+            this._searchId = 0;
+            this._search();
             return GLib.SOURCE_REMOVE;
         });
     }
 
-    _syncHintFont() {
-        if (!this._hintLabel || !this._entry) return;
-        try {
-            let fontStr = this._settings.get_string('font-name') || 'Cantarell 14';
-            let match = fontStr.match(/ (\d+(?:\.\d+)?)$/);
-            let fontSize = match ? parseFloat(match[1]) : 14;
-            let fontFamily = fontStr.replace(/ \d+(?:\.\d+)?$/, '');
-            let fontStyle = `font-family: "${fontFamily}"; font-size: ${fontSize}pt;`;
-            this._hintLabel.set_style(`${fontStyle} padding-left: 12px; background: transparent; color: rgba(255, 255, 255, 0.4); box-shadow: none;`);
-            this._entry.set_style(`${fontStyle} background: transparent; box-shadow: none; border: none;`);
-        } catch (e) { }
+    _search() {
+        const query = this._query.trim();
+        const max = this._settings.get_int('max-results');
+
+        if (query === '') {
+            this._results = this._settings.get_boolean('show-recent-apps')
+                ? HistoryManager.getRecentIds(max).map(getAppById).filter(Boolean)
+                : [];
+        } else {
+            this._results = searchApps(query, max,
+                this._settings.get_boolean('enable-fuzzy-search'));
+        }
+        this._renderResults();
     }
 
-    _buildUI() {
-        this._container = new St.Widget({
-            visible: false,
-            reactive: true,
-            layout_manager: new Clutter.BinLayout(),
-            style_class: 'launcher-overlay',
-            y_align: Clutter.ActorAlign.FILL,
-            x_align: Clutter.ActorAlign.FILL
+    _renderResults() {
+        this._list.destroy_all_children();
+        this._rows = [];
+
+        const query = this._query.trim();
+        const hasResults = this._results.length > 0;
+
+        this._scroll.visible = hasResults;
+        this._separator.visible = hasResults || query !== '';
+        this._emptyLabel.visible = !hasResults && query !== '';
+
+        this._results.forEach((app, i) => {
+            const row = this._createRow(app, i, query);
+            this._list.add_child(row);
+            this._rows.push(row);
         });
-        this._container.add_constraint(new Clutter.BindConstraint({
-            source: global.stage,
-            coordinate: Clutter.BindCoordinate.ALL
-        }));
 
-        const _isInsideBox = (x, y) => {
-            if (!this._mainBox) return false;
-            let [boxX, boxY] = this._mainBox.get_transformed_position();
-            let [bw, bh] = this._mainBox.get_size();
-            return (x >= boxX && x <= boxX + bw && y >= boxY && y <= boxY + bh);
-        };
+        this._selected = -1;
+        if (hasResults) this._select(0);
+        this._updateScrollHeight();
+        this._updateCompletion();
+    }
 
-        this._container.connect('scroll-event', (actor, event) => {
-            if (!this._isOpen || this._isPreviewMode) return Clutter.EVENT_PROPAGATE;
-            if (this._resultsView && this._resultsView.isSnippetFormVisible) return Clutter.EVENT_PROPAGATE;
-            if (this._resultsView && this._resultsView.isPluginGuideVisible) return Clutter.EVENT_PROPAGATE;
+    _createRow(app, index, query) {
+        const row = new St.Button({
+            style_class: 'rudra-row',
+            style: `${this._rowRadius} margin: ${this._spacing}px 0;`,
+            x_expand: true,
+            can_focus: false,
+            reactive: true,
+            track_hover: true,
+        });
 
-            let [x, y] = event.get_coords();
-            if (!_isInsideBox(x, y)) return Clutter.EVENT_PROPAGATE;
+        const content = new St.BoxLayout({
+            style_class: 'rudra-row-content',
+            orientation: Clutter.Orientation.HORIZONTAL,
+            x_expand: true,
+        });
 
-            let scrollView = this._resultsView && this._resultsView.widget;
-            if (scrollView && scrollView.visible) {
-                let direction = event.get_scroll_direction();
-                let adj = scrollView.get_vadjustment ? scrollView.get_vadjustment() : scrollView.vadjustment;
-                if (adj) {
-                    let step = 60;
-                    if (direction === Clutter.ScrollDirection.UP)
-                        adj.set_value(Math.max(adj.lower, adj.value - step));
-                    else if (direction === Clutter.ScrollDirection.DOWN)
-                        adj.set_value(Math.min(adj.upper - adj.page_size, adj.value + step));
-                }
+        const icon = new St.Icon({
+            style_class: 'rudra-row-icon',
+            icon_size: ICON_SIZE,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        if (app.icon) icon.gicon = app.icon;
+        else icon.icon_name = 'application-x-executable';
+        content.add_child(icon);
+
+        const textCol = new St.BoxLayout({
+            style_class: 'rudra-row-text',
+            orientation: Clutter.Orientation.VERTICAL,
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        const name = new St.Label({ style_class: 'rudra-row-name', style: this._font });
+        name.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        name.clutter_text.set_markup(highlightMarkup(app.name, query));
+        textCol.add_child(name);
+
+        let desc = app.description || '';
+        if (app.isSetting) desc = desc ? `Settings · ${desc}` : 'Settings';
+        if (desc) {
+            const { family, size } = this._fontInfo();
+            const descLabel = new St.Label({
+                style_class: 'rudra-row-desc',
+                style: `font-family: "${family}"; font-size: ${Math.max(7, size * 0.82).toFixed(1)}pt;`,
+                text: desc.replace(/\s+/g, ' '),
+            });
+            descLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            textCol.add_child(descLabel);
+        }
+        content.add_child(textCol);
+        row.set_child(content);
+
+        row.connect('clicked', () => {
+            this._select(index);
+            this._activateSelected();
+        });
+        return row;
+    }
+
+    _updateScrollHeight() {
+        if (this._rows.length === 0) return;
+        const visible = Math.min(this._settings.get_int('visible-results'), this._rows.length);
+        const width = this._box.width || this._settings.get_int('launcher-width');
+        const [, rowH] = this._rows[0].get_preferred_height(width);
+        const listPadding = this._list.get_theme_node().get_vertical_padding();
+        const height = Math.ceil(visible * (rowH + 2 * this._spacing) + listPadding);
+        this._scroll.set_height(height);
+    }
+
+    _select(index) {
+        if (this._rows.length === 0) return;
+        index = Math.max(0, Math.min(index, this._rows.length - 1));
+        if (this._selected >= 0 && this._rows[this._selected])
+            this._rows[this._selected].remove_style_pseudo_class('selected');
+        this._selected = index;
+        const row = this._rows[index];
+        row.add_style_pseudo_class('selected');
+        ensureActorVisibleInScrollView(this._scroll, row);
+        this._updateCompletion();
+    }
+
+    /* Inline completion: show the rest of the selected app's name greyed out. */
+    _updateCompletion() {
+        this._completion = '';
+        this._ghost.hide();
+
+        const typed = this._entry.get_text();
+        const app = this._results[this._selected];
+        if (!typed || !app) return;
+        if (!app.name.toLowerCase().startsWith(typed.toLowerCase()) || app.name.length === typed.length)
+            return;
+
+        this._completion = app.name;
+
+        // Draw only the untyped remainder, starting exactly where the entry's
+        // text ends.
+        const text = this._entry.clutter_text;
+        const [ok, endX] = text.position_to_coords(-1);
+        if (!ok) return;
+        const [textX] = text.get_transformed_position();
+        const [stackX] = this._ghost.get_parent().get_transformed_position();
+        this._ghost.set_text(app.name.slice(typed.length));
+        this._ghost.translation_x = Math.round(textX - stackX + endX);
+        this._ghost.show();
+    }
+
+    _acceptCompletion() {
+        if (!this._completion) return false;
+        const text = this._entry.clutter_text;
+        if (text.get_cursor_position() !== -1 && text.get_cursor_position() < text.get_text().length)
+            return false;
+        this._updatingEntry = true;
+        this._entry.set_text(this._completion);
+        text.set_cursor_position(-1);
+        this._updatingEntry = false;
+        this._query = this._completion;
+        this._completion = '';
+        this._ghost.hide();
+        return true;
+    }
+
+    _onKeyPress(event) {
+        const sym = event.get_key_symbol();
+
+        if (sym === Clutter.KEY_Escape || this._isToggleShortcut(event)) {
+            this.close();
+            return Clutter.EVENT_STOP;
+        }
+
+        switch (sym) {
+        case Clutter.KEY_Down:
+        case Clutter.KEY_KP_Down:
+            this._select(this._selected + 1);
+            return Clutter.EVENT_STOP;
+        case Clutter.KEY_Up:
+        case Clutter.KEY_KP_Up:
+            this._select(this._selected - 1);
+            return Clutter.EVENT_STOP;
+        case Clutter.KEY_Page_Down:
+            this._select(this._selected + this._settings.get_int('visible-results'));
+            return Clutter.EVENT_STOP;
+        case Clutter.KEY_Page_Up:
+            this._select(this._selected - this._settings.get_int('visible-results'));
+            return Clutter.EVENT_STOP;
+        case Clutter.KEY_Tab:
+        case Clutter.KEY_Right:
+            if (this._acceptCompletion()) return Clutter.EVENT_STOP;
+            if (sym === Clutter.KEY_Tab) {
+                this._select(this._selected + 1);
                 return Clutter.EVENT_STOP;
             }
-        });
-
-        this._container.connect('button-press-event', (actor, event) => {
-            if (!this._isOpen || this._isPreviewMode) return Clutter.EVENT_PROPAGATE;
-            let [x, y] = event.get_coords();
-
-            const hideMenuIfOutside = (menu, btn) => {
-                if (!menu || !menu.visible) return false;
-                let [mx, my] = menu.get_transformed_position();
-                let [mw, mh] = menu.get_transformed_size();
-                if (x >= mx && x <= mx + mw && y >= my && y <= my + mh) return false;
-
-                if (btn) {
-                    let [bx, by] = btn.get_transformed_position();
-                    let [bw, bh] = btn.get_transformed_size();
-                    if (x >= bx && x <= bx + bw && y >= by && y <= by + bh) return false;
-                }
-
-                menu.hide();
-                return true;
-            };
-
-            hideMenuIfOutside(this._filterMenu, this._filterButton);
-            hideMenuIfOutside(this._categoryMenu, this._categoryButton);
-            hideMenuIfOutside(this._tagMenu, this._tagButton);
-
             return Clutter.EVENT_PROPAGATE;
-        });
-
-        this._mainBox = new St.Widget({
-            layout_manager: new Clutter.BinLayout(),
-            reactive: true,
-            x_align: Clutter.ActorAlign.START,
-            y_align: Clutter.ActorAlign.START,
-            style: 'background-image: none; box-shadow: none;'
-        });
-
-        this._tintBg = new St.Widget({
-            name: 'RudraTintBg',
-            x_expand: true,
-            y_expand: true,
-            style: 'background-image: none;'
-        });
-
-        let initialWidth = 660;
-        try { initialWidth = this._settings.get_int('launcher-width'); } catch (e) { }
-
-        this._contentBox = new St.BoxLayout({
-            vertical: true,
-            width: initialWidth,
-            style: 'background: transparent; background-image: none; box-shadow: none;'
-        });
-
-        this._headerBox = new St.BoxLayout({
-            vertical: false,
-            reactive: true,
-            x_expand: true,
-            style: 'padding: 16px 20px; background: transparent; background-image: none; box-shadow: none;'
-        });
-
-        setupFilterMenu(this);
-
-        this._entryContainer = new Clutter.Actor({
-            layout_manager: new Clutter.BinLayout(),
-            x_expand: true
-        });
-        this._hintLabel = new St.Label({
-            text: '',
-            reactive: false,
-            visible: false,
-            x_expand: true,
-            x_align: Clutter.ActorAlign.FILL,
-            y_align: Clutter.ActorAlign.CENTER,
-            style_class: 'rudra-hint-label',
-            style: 'background: transparent; background-image: none; box-shadow: none;'
-        });
-        this._hintLabel.clutter_text.ellipsize = 3;
-        this._syncHintFont();
-
-        this._entry = new St.Entry({
-            hint_text: 'Search apps...',
-            can_focus: true,
-            x_expand: true,
-            y_align: Clutter.ActorAlign.CENTER
-        });
-        this._entry.set_style_class_name('rudra-entry-clear');
-
-        this._entry.clutter_text.connect('button-press-event', () => {
-            if (this._gridFocusMode) {
-                this._gridFocusMode = false;
-                this._entry.remove_style_class_name('rudra-grid-focus');
-            }
-            return Clutter.EVENT_PROPAGATE;
-        });
-
-        this._entryContainer.add_child(this._hintLabel);
-        this._entryContainer.add_child(this._entry);
-        this._headerBox.add_child(this._entryContainer);
-
-        setupViewToggle(this);
-        setupCategoryMenu(this);
-        setupTagMenu(this);
-
-        this._separator = new St.Widget({ x_expand: true, visible: false });
-        this._resultsView = new SearchResults(this, this._settings);
-
-        this._contentBox.add_child(this._headerBox);
-        this._contentBox.add_child(this._separator);
-        this._contentBox.add_child(this._resultsView.widget);
-
-        this._mainBox.add_child(this._tintBg);
-        this._mainBox.add_child(this._contentBox);
-        this._container.add_child(this._mainBox);
-        Main.uiGroup.add_child(this._container);
-        Main.uiGroup.set_child_above_sibling(this._container, null);
-
-        this._resultsView.onVisibilityChange = (isVisible) => { this._separator.visible = isVisible; };
-        
-        bindEntryEvents(this);
+        case Clutter.KEY_ISO_Left_Tab:
+            this._select(this._selected - 1);
+            return Clutter.EVENT_STOP;
+        case Clutter.KEY_Return:
+        case Clutter.KEY_KP_Enter:
+        case Clutter.KEY_ISO_Enter:
+            this._activateSelected();
+            return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
     }
 
-    showModeHint(text) {
-        if (this._isOpen === false) return;
-        this._syncHintFont();
-        this._suggestedSuffix = '';
-        this._hintLabel.set_text(text);
-        if (this._autocompleteIdleId) {
-            GLib.source_remove(this._autocompleteIdleId);
-            this._autocompleteIdleId = 0;
+    _activateSelected() {
+        // Flush a pending search so Enter right after typing launches the
+        // right app.
+        if (this._searchId) {
+            GLib.source_remove(this._searchId);
+            this._searchId = 0;
+            this._search();
         }
-        this._autocompleteIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            this._autocompleteIdleId = 0;
-            if (this._isOpen === false) return GLib.SOURCE_REMOVE;
-            let cursorRect = this._entry.clutter_text.get_cursor_rect();
-            this._hintLabel.set_translation(cursorRect.origin.x + 12, 0, 0);
-            this._hintLabel.show();
-            return GLib.SOURCE_REMOVE;
-        });
-    }
+        const app = this._results[this._selected];
+        if (!app) return;
 
-    showAutocomplete(appName, extraHint = '') {
-        if (this._isOpen === false) return;
-        if (this._autocompleteIdleId) {
-            GLib.source_remove(this._autocompleteIdleId);
-            this._autocompleteIdleId = 0;
-        }
+        HistoryManager.record(app.id);
+        this.close();
 
-        let typedText = this._userTypedText;
-        
-        let triggersExact = [
-            getTrigger(this._settings, 'trigger-clipboard'),
-            getTrigger(this._settings, 'trigger-icon'),
-            getTrigger(this._settings, 'trigger-emoji'),
-            getTrigger(this._settings, 'trigger-plugin'),
-            getTrigger(this._settings, 'trigger-google'),
-            getTrigger(this._settings, 'trigger-youtube'),
-            getTrigger(this._settings, 'trigger-ddg'),
-            getTrigger(this._settings, 'trigger-wiki'),
-            getTrigger(this._settings, 'trigger-perplexity'),
-            getTrigger(this._settings, 'trigger-cohere'),
-            getTrigger(this._settings, 'trigger-ai'),
-            '!', '.', '>'
-        ];
-
-        let isSpecialMode = triggersExact.some(t => typedText.toLowerCase().startsWith(t.toLowerCase()));
-
-        if (isSpecialMode === true || !typedText || !appName) {
-            this._hintLabel.hide();
-            this._suggestedSuffix = '';
-            return;
-        }
-
-        let isPrefixExact = appName.toLowerCase().startsWith(typedText.toLowerCase());
-
-        if (isPrefixExact && typedText.length > 0) {
-            let correctCasePrefix = appName.substring(0, typedText.length);
-            if (typedText !== correctCasePrefix) {
-                this._updatingEntry = true;
-                this._entry.set_text(correctCasePrefix);
-                this._userTypedText = correctCasePrefix;
-                this._entry.clutter_text.set_cursor_position(-1);
-                this._updatingEntry = false;
-                typedText = correctCasePrefix;
-            }
-        }
-
-        let textToShow = appName + extraHint;
-        this._suggestedSuffix = appName;
-
-        if (!textToShow) { this._hintLabel.hide(); return; }
-
-        this._autocompleteIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-            this._autocompleteIdleId = 0;
-            if (this._isOpen === false || this._entry.get_text() !== typedText) return GLib.SOURCE_REMOVE;
-
-            this._hintLabel.set_text(textToShow);
-
-            if (isPrefixExact) {
-                this._hintLabel.set_translation(0, 0, 0);
+        try {
+            const shellApp = Shell.AppSystem.get_default().lookup_app(app.id);
+            if (shellApp) {
+                shellApp.activate();
             } else {
-                let cursorRect = this._entry.clutter_text.get_cursor_rect();
-                this._hintLabel.set_translation(cursorRect.origin.x + 10, 0, 0);
+                const ctx = global.create_app_launch_context(0, -1);
+                app.appInfo.launch([], ctx);
             }
-
-            this._hintLabel.show();
-            return GLib.SOURCE_REMOVE;
-        });
+        } catch (e) {
+            console.error(`Rudra: failed to launch ${app.id}:`, e);
+            Main.notifyError('Rudra', `Could not launch ${app.name}: ${e.message}`);
+        }
     }
 
-    toggle() { if (this._isOpen === true) this.close(); else this.open(false); }
+    /* ------------------------------------------------------- open/close */
 
-    open(isPreview = false) {
-        if (this._isOpen === true && this._isPreviewMode === isPreview) return;
-        this._syncHintFont();
-        if (Main.overview.visible === true) return;
+    toggle() {
+        if (this._isOpen) this.close();
+        else this.open();
+    }
 
+    open() {
+        if (this._isOpen || Main.overview.visible) return;
+
+        this._grab = Main.pushModal(this._overlay, { actionMode: Shell.ActionMode.POPUP });
         this._isOpen = true;
-        this._isPreviewMode = isPreview;
-        this._userTypedText = '';
-        this._container.show();
-        this._container.get_parent().set_child_above_sibling(this._container, null);
 
-        this._entry.clutter_text.set_text('');
-        this._hintLabel.hide();
-        this._suggestedSuffix = '';
+        this._updatingEntry = true;
+        this._entry.set_text('');
+        this._updatingEntry = false;
+        this._query = '';
 
-        if (this._resultsView) {
-            this._resultsView._searchTimestamp = 0;
-            this._resultsView.update('');
-        }
+        this._position();
+        this._overlay.show();
+        Main.layoutManager.uiGroup.set_child_above_sibling(this._overlay, null);
+        this._search();
 
-        this._separator.visible = false;
-        positionLauncherBox(this._mainBox, this._settings);
-
-        if (this._focusTimeoutId) {
-            GLib.source_remove(this._focusTimeoutId);
-            this._focusTimeoutId = 0;
-        }
-
-        if (isPreview) {
-            this._container.reactive = false;
-            global.stage.set_key_focus(null);
-        } else {
-            this._container.reactive = true;
-
-            if (!this._modalActive) {
-                this._modalGrab = Main.pushModal(this._container, { actionMode: Shell.ActionMode.ALL });
-                this._modalActive = true;
-            }
-
-            this._focusTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 10, () => {
-                this._focusTimeoutId = 0;
-                if (this._entry && this._isOpen === true) global.stage.set_key_focus(this._entry);
-                return GLib.SOURCE_REMOVE;
-            });
-        }
+        this._focusId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._focusId = 0;
+            if (this._isOpen) this._entry.grab_key_focus();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     close() {
-        if (this._isOpen === false) return;
-
-        let currentFocus = global.stage.get_key_focus();
-        if (currentFocus && this._container.contains(currentFocus)) {
-            global.stage.set_key_focus(null);
-        }
-
-        if (this._modalActive) {
-            this._modalActive = false;
-            try {
-                if (this._modalGrab) {
-                    Main.popModal(this._modalGrab);
-                    this._modalGrab = null;
-                } else {
-                    Main.popModal(this._container);
-                }
-            } catch (e) {
-                console.error('Rudra popModal Error:', e);
-            }
-        }
-
-        this._container.hide();
-
+        if (!this._isOpen) return;
         this._isOpen = false;
-        this._isPreviewMode = false;
-        this._gridFocusMode = false;
 
-        this._entry.remove_style_class_name('rudra-grid-focus');
-        this._userTypedText = '';
-        this._entry.clutter_text.set_text('');
-        this._entry.set_hint_text('Search apps...');
+        if (this._searchId) { GLib.source_remove(this._searchId); this._searchId = 0; }
+        if (this._focusId) { GLib.source_remove(this._focusId); this._focusId = 0; }
 
-        this._hintLabel.hide();
-        this._suggestedSuffix = '';
-        if (this._headerBox) this._headerBox.show();
-        if (this._resultsView) this._resultsView.clear();
+        if (this._grab) {
+            Main.popModal(this._grab);
+            this._grab = null;
+        }
 
-        if (this._previewTimeoutId) { GLib.source_remove(this._previewTimeoutId); this._previewTimeoutId = 0; }
-        if (this._autocompleteIdleId) { GLib.source_remove(this._autocompleteIdleId); this._autocompleteIdleId = 0; }
-        if (this._searchTimeoutId) { GLib.source_remove(this._searchTimeoutId); this._searchTimeoutId = 0; }
-        if (this._focusTimeoutId) { GLib.source_remove(this._focusTimeoutId); this._focusTimeoutId = 0; }
-
-        if (this._filterMenu) this._filterMenu.hide();
-        if (this._categoryMenu) this._categoryMenu.hide();
-        if (this._viewToggleBox) this._viewToggleBox.hide();
-
-        this._currentFilter = 'all';
-        if (this._filterIcon) this._filterIcon.set_icon_name('system-search-symbolic');
-        if (this._categoryButton) this._categoryButton.hide();
-        if (this.rebuildFilterMenu) this.rebuildFilterMenu();
-
-        if (typeof setCategory === 'function') setCategory('All');
-        if (typeof setIconCategory === 'function') setIconCategory('All');
-        if (this._catLabel) this._catLabel.set_text('All');
-        SnippetManager.setTagFilter('All');
-        if (this._tagLabel) this._tagLabel.set_text('All Tags');
-        if (this._tagMenu) this._tagMenu.hide();
-        if (this._tagButton) this._tagButton.hide();
+        this._overlay.hide();
+        this._ghost.hide();
+        this._completion = '';
+        this._results = [];
+        this._list.destroy_all_children();
+        this._rows = [];
+        this._selected = -1;
     }
 
     destroy() {
         this.close();
-        if (this._stageKeyId && this._container) { this._container.disconnect(this._stageKeyId); this._stageKeyId = 0; }
-        if (this._focusTimeoutId) { GLib.source_remove(this._focusTimeoutId); this._focusTimeoutId = 0; }
-        if (this._previewTimeoutId) { GLib.source_remove(this._previewTimeoutId); this._previewTimeoutId = 0; }
-        if (this._autocompleteIdleId) { GLib.source_remove(this._autocompleteIdleId); this._autocompleteIdleId = 0; }
-        if (this._searchTimeoutId) { GLib.source_remove(this._searchTimeoutId); this._searchTimeoutId = 0; }
-        if (this._overviewShowingId) { Main.overview.disconnect(this._overviewShowingId); this._overviewShowingId = 0; }
-        if (this._settingsSignal) { this._settings.disconnect(this._settingsSignal); this._settingsSignal = 0; }
-        if (this._shortcutSignal) { this._settings.disconnect(this._shortcutSignal); this._shortcutSignal = 0; }
-        if (this._resultsView) this._resultsView.destroy();
-        if (this._container) this._container.destroy();
+        if (this._settingsId) { this._settings.disconnect(this._settingsId); this._settingsId = 0; }
+        if (this._overviewId) { Main.overview.disconnect(this._overviewId); this._overviewId = 0; }
+        this._overlay.destroy();
+        this._overlay = null;
+        HistoryManager.destroy();
+        this._settings = null;
     }
 }
