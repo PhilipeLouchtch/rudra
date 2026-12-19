@@ -1,0 +1,6 @@
+{
+  "uuid": "helper@rudra",
+  "name": "Rudra screenshot helper",
+  "description": "Opens Rudra, types a query and takes a screenshot. Only used by tools/screenshot.",
+  "shell-version": ["48", "49", "50", "51"]
+}

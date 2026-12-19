@@ -14,8 +14,23 @@ Find and launch any installed app from a single keystroke.
 
 <br>
 
-[Installation](#installation) · [Features](#features) · [Usage](#usage) · [Support](#support)
+[About this fork](#about-this-fork) · [Installation](#installation) · [Features](#features) · [Usage](#usage) · [Support](#support)
 
+</div>
+
+---
+
+## About this fork
+
+This is a fork of [NarkAgni/rudra](https://github.com/NarkAgni/rudra). The original extension seems to have been abandoned, but I had grown used to it and wanted to keep using it on newer GNOME releases, so it has been ported to GNOME Shell 51.
+
+I only need the app launcher itself, so everything else is gone: the AI assistant, clipboard history, snippets, plugins, the emoji and icon browsers, and file and web search. To me those features were unnecessary bloat and a maintenance burden. The default dark theme also appeared to be broken, and since I prefer light themes during the day, the launcher now comes with a single light theme instead.
+
+All changes in this fork were made by [Claude Code](https://claude.com/claude-code).
+
+<div align="center">
+  <img src="media/launcher.png" alt="Rudra Launcher" width="100%" style="border-radius: 10px; margin: 12px 0;">
+  <sub>The launcher on GNOME Shell 51. Regenerate this screenshot with <code>tools/screenshot/run.sh</code>.</sub>
 </div>
 
 ---
