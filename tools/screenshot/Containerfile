@@ -1,0 +1,14 @@
+# Headless GNOME Shell used to take the README screenshot.
+FROM registry.fedoraproject.org/fedora:45
+
+# Optional extra CA certificate, for building behind a TLS-intercepting proxy.
+COPY extra-ca/ /etc/pki/ca-trust/source/anchors/
+RUN update-ca-trust
+
+RUN dnf -y install --setopt=install_weak_deps=False \
+        gnome-shell mutter gjs glib2 dbus-daemon python3-dbusmock python3-pillow \
+        mesa-dri-drivers gnome-backgrounds adwaita-icon-theme \
+        gnome-text-editor gnome-calculator gnome-clocks gnome-extensions-app \
+    && dnf clean all
+
+RUN useradd -m shot
